@@ -304,7 +304,7 @@ def test_loads_current_ncn_features_from_public_service(monkeypatch: pytest.Monk
         assert timeout == 90
         return Response()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("satn.sources.open_public_https_endpoint", fake_urlopen)
 
     result = _load_ncn_features("https://example.test/FeatureServer", boundary)
 
@@ -341,7 +341,10 @@ def test_ncn_pagination_rejects_a_transfer_limit_page_without_progress(
         def read(self) -> bytes:
             return json.dumps(payload).encode()
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda request, timeout: Response())
+    monkeypatch.setattr(
+        "satn.sources.open_public_https_endpoint",
+        lambda request, timeout: Response(),
+    )
 
     with pytest.raises(ValueError, match="transfer limit without returning features"):
         _load_ncn_features("https://example.test/FeatureServer", source_frames().boundary)
@@ -381,7 +384,7 @@ def test_loads_reclassified_ncn_features_as_declassified_route_evidence(
         assert timeout == 90
         return Response()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("satn.sources.open_public_https_endpoint", fake_urlopen)
 
     result = _load_reclassified_ncn_features(
         "https://example.test/Reclassified/FeatureServer",

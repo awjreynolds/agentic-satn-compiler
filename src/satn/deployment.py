@@ -180,6 +180,7 @@ def _gradient_band(properties: dict[str, object]) -> str:
 
 def _service_worker(deployment_id: str, run_id: str, shell_assets: list[str]) -> str:
     cache_name = f"satn-{deployment_id}-{run_id}"
+    cache_prefix = f"satn-{deployment_id}-"
     shell = ["./", "index.html", "data.js", "publication.json", *sorted(shell_assets)]
     return f"""const CACHE = {json.dumps(cache_name)};
 self.addEventListener("install", event => {{
@@ -189,7 +190,8 @@ self.addEventListener("install", event => {{
 self.addEventListener("activate", event => {{
   event.waitUntil((async () => {{
     const keys = await caches.keys();
-    await Promise.all(keys.filter(key => key.startsWith("satn-{deployment_id}-") && key !== CACHE)
+    await Promise.all(keys.filter(
+      key => key.startsWith({json.dumps(cache_prefix)}) && key !== CACHE)
       .map(key => caches.delete(key)));
     await self.clients.claim();
   }})());

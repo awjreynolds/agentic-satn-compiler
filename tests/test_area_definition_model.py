@@ -6,6 +6,7 @@ import hashlib
 import shutil
 from pathlib import Path
 
+import pytest
 import yaml
 
 from satn import compile
@@ -31,6 +32,26 @@ def test_weca_is_a_canonical_area_definition_with_canonical_serialized_identity(
     assert definition.deployment_slug == "weca"
     assert definition.model_dump(mode="json")["area_id"] == "west-of-england"
     assert "council_id" not in definition.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("deployment_id", '../escape'),
+        ("deployment_id", 'x");self.pwned=true;//'),
+        ("area_id", "Uppercase-Area"),
+    ],
+)
+def test_area_definition_rejects_non_portable_deployment_identity(
+    field: str,
+    value: str,
+) -> None:
+    source = PROJECT / "deployments" / "weca" / "area.yaml"
+    raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+    raw[field] = value
+
+    with pytest.raises(ValueError, match="lowercase letters, digits, and hyphens"):
+        AreaDefinition(config_path=source, **raw)
 
 
 def test_banes_and_weca_share_urban_classification_inputs() -> None:
@@ -135,6 +156,7 @@ def test_single_and_multi_boundary_definitions_enter_public_snapshot_and_compile
     raw["area_name"] = "Tiny Regional Area"
     raw.pop("council_name")
     raw["deployment_id"] = "tiny-region"
+    raw["publication"]["output_dir"] = "work/regional-output"
     raw["source"]["snapshot_id"] = "fixture-regional-001"
     raw["source"]["osm_place_queries"] = ["First constituent", "Second constituent"]
     regional_path = fixture / "regional-area.yaml"

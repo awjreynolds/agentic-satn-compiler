@@ -1,7 +1,7 @@
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **banes-satn** (19325 symbols, 32342 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **agentic-satn-compiler** (29204 symbols, 48807 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze` in terminal first.
 
@@ -24,10 +24,10 @@ This project is indexed by GitNexus as **banes-satn** (19325 symbols, 32342 rela
 
 | Resource | Use for |
 |----------|---------|
-| `gitnexus://repo/banes-satn/context` | Codebase overview, check index freshness |
-| `gitnexus://repo/banes-satn/clusters` | All functional areas |
-| `gitnexus://repo/banes-satn/processes` | All execution flows |
-| `gitnexus://repo/banes-satn/process/{name}` | Step-by-step execution trace |
+| `gitnexus://repo/agentic-satn-compiler/context` | Codebase overview, check index freshness |
+| `gitnexus://repo/agentic-satn-compiler/clusters` | All functional areas |
+| `gitnexus://repo/agentic-satn-compiler/processes` | All execution flows |
+| `gitnexus://repo/agentic-satn-compiler/process/{name}` | Step-by-step execution trace |
 
 ## CLI
 

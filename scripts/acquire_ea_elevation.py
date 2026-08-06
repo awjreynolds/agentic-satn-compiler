@@ -70,6 +70,9 @@ WECA_AUTHORITIES = (
     "South Gloucestershire",
 )
 MAX_WCS_ATTEMPTS = 3
+MAX_WCS_RESPONSE_BYTES = 64 * 1024 * 1024
+MAX_TILE_SIZE_M = 5000
+MAX_WORKERS = 16
 MAX_PROGRESS_HEARTBEATS = 20
 _TILE_RECEIPT_CONTRACT = "satn-ea-dtm-tile-receipt/v1"
 _WCS_VERSION = "2.0.1"
@@ -315,8 +318,12 @@ def _tile_request_payload(
 ) -> dict[str, object]:
     """Return the local-path-free identity of one governed WCS tile request."""
 
-    if not isinstance(tile_size_m, int) or tile_size_m <= 0:
-        raise ValueError("EA WCS tile_size_m must be a positive integer")
+    if (
+        not isinstance(tile_size_m, int)
+        or isinstance(tile_size_m, bool)
+        or not 1 <= tile_size_m <= MAX_TILE_SIZE_M
+    ):
+        raise ValueError(f"EA WCS tile_size_m must be between 1 and {MAX_TILE_SIZE_M}")
     if not isinstance(spacing_m, (int, float)) or not math.isfinite(spacing_m) or spacing_m <= 0:
         raise ValueError("EA WCS spacing_m must be a positive finite number")
     spacing_mm = round(float(spacing_m) * 1000)
@@ -616,7 +623,12 @@ def acquire_tile(
         try:
             request = urllib.request.Request(url, headers={"User-Agent": "banes-satn/1"})
             with urllib.request.urlopen(request, timeout=120) as response:
-                raw_bytes = response.read()
+                raw_bytes = response.read(MAX_WCS_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_WCS_RESPONSE_BYTES:
+                raise ValueError(
+                    "EA WCS response exceeds the "
+                    f"{MAX_WCS_RESPONSE_BYTES}-byte acquisition limit"
+                )
             if not raw_bytes.startswith((b"II", b"MM")):
                 raise ValueError("EA WCS did not return a GeoTIFF")
             raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -1128,6 +1140,14 @@ def write_evidence(
     max_wcs_attempts: int = MAX_WCS_ATTEMPTS,
     supplemental_route_paths: list[Path] | None = None,
 ) -> dict[str, object]:
+    if not isinstance(workers, int) or isinstance(workers, bool) or not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"EA WCS workers must be between 1 and {MAX_WORKERS}")
+    _tile_request_payload(
+        (0, 0),
+        tile_size_m=tile_size_m,
+        spacing_m=spacing_m,
+        endpoint=endpoint,
+    )
     supplemental_route_paths = supplemental_route_paths or []
     route_copy = output_path.with_name(f"{output_path.stem}.sampled-routes.geojson")
     _combined_sample_routes(route_path, supplemental_route_paths).to_file(

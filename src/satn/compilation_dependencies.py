@@ -210,6 +210,7 @@ EXCLUDED_COMPONENTS: Final[dict[str, str]] = {
     ),
     "satn/assets/maplibre-gl.css": "review-map presentation asset",
     "satn/assets/maplibre-gl.js": "review-map presentation asset",
+    "satn/assets/vendor-manifest.json": "review-map vendor integrity metadata",
     "satn/assets/osm-network-osmconf.ini": (
         "closed OpenStreetMap OGR tag mapping for the additive Local Evidence adapter; "
         "not a compiler input before equivalence cutover"

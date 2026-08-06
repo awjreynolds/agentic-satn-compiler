@@ -45,8 +45,8 @@ class _TileResponse:
     def __exit__(self, *_args: object) -> None:
         return None
 
-    def read(self) -> bytes:
-        return self._payload
+    def read(self, size: int = -1) -> bytes:
+        return self._payload if size < 0 else self._payload[:size]
 
 
 def _valid_tile_bytes(
@@ -342,6 +342,50 @@ def test_exhausted_wcs_tile_is_bounded_and_retained_as_nodata_provenance(
     assert path is None and digest is None
     assert used == attempts == 2
     assert failure == "OSError: persistent 500"
+
+
+def test_wcs_tile_response_exceeding_byte_budget_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(acquisition, "MAX_WCS_RESPONSE_BYTES", 4)
+    monkeypatch.setattr(
+        acquisition.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _TileResponse(b"IIoversized"),
+    )
+
+    _key, path, _url, digest, attempts, failure = acquisition.acquire_tile(
+        (70, 30), tmp_path, tile_size_m=20, spacing_m=10, max_attempts=1
+    )
+
+    assert path is None and digest is None and attempts == 1
+    assert failure == "ValueError: EA WCS response exceeds the 4-byte acquisition limit"
+
+
+def test_wcs_tile_and_worker_limits_fail_before_acquisition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="tile_size_m must be between"):
+        acquisition._tile_request_payload(
+            (0, 0),
+            tile_size_m=acquisition.MAX_TILE_SIZE_M + 1,
+            spacing_m=10,
+            endpoint=acquisition.ENDPOINT,
+        )
+
+    monkeypatch.setattr(
+        acquisition,
+        "_combined_sample_routes",
+        lambda *_args: pytest.fail("worker validation must happen before route loading"),
+    )
+    with pytest.raises(ValueError, match="workers must be between"):
+        acquisition.write_evidence(
+            tmp_path / "routes.geojson",
+            tmp_path / "elevation.geojson",
+            tmp_path / "cache",
+            workers=acquisition.MAX_WORKERS + 1,
+        )
 
 
 def test_arbitrary_endpoint_cannot_mint_a_governed_tile_receipt(

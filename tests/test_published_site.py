@@ -25,6 +25,7 @@ def test_area_deployment_requires_explicit_authority_outside_definition_workspac
     fixture = tmp_path / "fixture"
     shutil.copytree(PROJECT / "examples" / "fixture", fixture)
     definition = CouncilConfig.from_yaml(fixture / "council.yaml")
+    definition.publication.output_dir = fixture / "work" / "fresh-output"
     snapshot(definition)
     compile(definition)
     external = tmp_path / "external-deployment"

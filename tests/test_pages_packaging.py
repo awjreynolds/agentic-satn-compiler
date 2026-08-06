@@ -711,6 +711,7 @@ def test_real_fixture_bootstrap_lock_rebuild_package_and_isolated_validation(
         council_path.read_text(encoding="utf-8")
         .replace("council_id: tiny-council", "area_id: tiny-council")
         .replace("council_name: Tiny Council", "area_name: Tiny Council")
+        .replace("output_dir: work/output", "output_dir: work/fresh-output")
         + "\ndeployment_id: tiny-council\n",
         encoding="utf-8",
     )

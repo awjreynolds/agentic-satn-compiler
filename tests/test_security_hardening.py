@@ -9,8 +9,13 @@ import pytest
 
 from lcwip.publication import ARTIFACTS, _validate_zip
 from satn import sources
+from satn.deployment import _service_worker
 from satn.publisher import _validate_review_map_zip
-from satn.remote_endpoints import validate_configured_https_endpoint
+from satn.remote_endpoints import (
+    _public_addresses,
+    _RejectRedirects,
+    validate_configured_https_endpoint,
+)
 
 
 @pytest.mark.parametrize(
@@ -33,6 +38,41 @@ def test_configured_remote_endpoint_rejects_unsafe_locations(endpoint: str) -> N
 def test_configured_remote_endpoint_accepts_production_service() -> None:
     endpoint = "https://services5.arcgis.com/example/FeatureServer"
     assert validate_configured_https_endpoint(endpoint, field_name="endpoint") == endpoint
+
+
+def test_resolved_remote_endpoint_rejects_any_private_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "satn.remote_endpoints.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (2, 1, 6, "", ("203.0.113.10", 443)),
+            (2, 1, 6, "", ("127.0.0.1", 443)),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="non-public IP"):
+        _public_addresses("https://example.test/data", field_name="fixture")
+
+
+def test_remote_endpoint_redirects_are_rejected() -> None:
+    with pytest.raises(ValueError, match="redirects are disabled"):
+        _RejectRedirects().redirect_request(
+            object(),
+            None,
+            302,
+            "Found",
+            {},
+            "https://127.0.0.1/private",
+        )
+
+
+def test_service_worker_serializes_cache_prefix_as_javascript_data() -> None:
+    deployment_id = 'x");self.pwned=true;//'
+    generated = _service_worker(deployment_id, "run", [])
+
+    assert f"key.startsWith({json.dumps(f'satn-{deployment_id}-')})" in generated
+    assert 'key.startsWith("satn-x");self.pwned=true;//-")' not in generated
 
 
 def test_bounded_response_read_rejects_chunked_overflow() -> None:
@@ -69,7 +109,7 @@ def test_arcgis_page_budget_is_checked_before_next_request(
             return value
 
     monkeypatch.setattr(sources, "ARCGIS_MAX_PAGES", 1)
-    monkeypatch.setattr(sources.urllib.request, "urlopen", lambda *_args, **_kwargs: Response())
+    monkeypatch.setattr(sources, "open_public_https_endpoint", lambda *_args: Response())
     boundary = gpd.GeoDataFrame(geometry=[Polygon([(0, 0), (1, 0), (1, 1), (0, 0)])], crs=4326)
     with pytest.raises(ValueError, match="page budget"):
         sources._load_arcgis_cycle_routes(

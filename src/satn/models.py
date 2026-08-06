@@ -30,6 +30,7 @@ from satn.remote_endpoints import validate_configured_https_endpoint
 PublicationContractText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 _SNAPSHOT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DEPLOYMENT_SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _WINDOWS_RESERVED_DEVICE_BASENAMES = frozenset(
     {
         "con",
@@ -61,6 +62,14 @@ def safe_snapshot_id(value: object, *, field_name: str = "snapshot_id") -> str:
         or device_stem in _WINDOWS_RESERVED_DEVICE_BASENAMES
     ):
         raise ValueError(f"{field_name} must be a safe snapshot basename")
+    return value
+
+
+def safe_deployment_slug(value: object, *, field_name: str) -> str:
+    """Accept the portable lowercase identifier used in URLs and paths."""
+
+    if not isinstance(value, str) or _DEPLOYMENT_SLUG_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"{field_name} must use lowercase letters, digits, and hyphens")
     return value
 
 
@@ -524,6 +533,13 @@ class AreaDefinition(BaseModel):
     atm: ATMConfig = Field(default_factory=ATMConfig)
     publication: PublicationConfig
 
+    @field_validator("area_id", "deployment_id")
+    @classmethod
+    def validate_deployment_identity(cls, value: str | None, info: Any) -> str | None:
+        if value is None:
+            return None
+        return safe_deployment_slug(value, field_name=info.field_name)
+
     @model_validator(mode="after")
     def resolve_paths(self) -> Self:
         _resolve_definition_paths(self)
@@ -637,6 +653,13 @@ class CouncilConfig(BaseModel):
     compilation: CompilationConfig = Field(default_factory=CompilationConfig)
     atm: ATMConfig = Field(default_factory=ATMConfig)
     publication: PublicationConfig
+
+    @field_validator("council_id", "deployment_id")
+    @classmethod
+    def validate_deployment_identity(cls, value: str | None, info: Any) -> str | None:
+        if value is None:
+            return None
+        return safe_deployment_slug(value, field_name=info.field_name)
 
     @model_validator(mode="before")
     @classmethod

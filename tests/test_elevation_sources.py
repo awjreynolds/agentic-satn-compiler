@@ -2154,7 +2154,7 @@ def test_remote_national_elevation_request_uses_governed_bbox(
         assert timeout == 90
         return Response()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("satn.sources.open_public_https_endpoint", fake_urlopen)
 
     path = snapshot(config)
 
@@ -2225,7 +2225,7 @@ def test_empty_remote_coverage_is_snapshotted_as_explicit_unknown(
         assert timeout == 90
         return Response()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("satn.sources.open_public_https_endpoint", fake_urlopen)
 
     path = snapshot(config)
     result = compile(config)

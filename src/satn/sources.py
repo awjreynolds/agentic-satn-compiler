@@ -74,6 +74,7 @@ from satn.models import (
     OfficialRoadClassification,
     safe_snapshot_id,
 )
+from satn.remote_endpoints import open_public_https_endpoint
 from satn.settlement import assess_community_urban_eligibility
 from satn.streaming_geojson import iter_geojson_features
 
@@ -2512,7 +2513,7 @@ def _load_remote_elevation(
     query.append(("bbox", ",".join(f"{value:.8f}" for value in (minx, miny, maxx, maxy))))
     url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(query)))
     request = urllib.request.Request(url, headers={"Accept": "application/geo+json"})
-    with urllib.request.urlopen(request, timeout=governed.timeout_seconds) as response:
+    with open_public_https_endpoint(request, governed.timeout_seconds) as response:
         payload = json.loads(
             _read_response_with_limit(
                 response,
@@ -2685,7 +2686,7 @@ def _load_arcgis_cycle_routes(
             f"{service_url.rstrip('/')}/0/query?{parameters}",
             headers={"User-Agent": "banes-satn/0.1 cycle-route snapshot"},
         )
-        with urllib.request.urlopen(request, timeout=90) as response:
+        with open_public_https_endpoint(request, 90) as response:
             payload = json.loads(
                 _read_response_with_limit(
                     response,

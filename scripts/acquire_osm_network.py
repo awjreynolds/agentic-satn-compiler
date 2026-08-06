@@ -14,6 +14,10 @@ from pathlib import Path
 
 from satn import osm_network_adapter
 from satn.evidence_contracts import IngestionContract
+from satn.remote_endpoints import (
+    open_public_https_endpoint,
+    validate_configured_https_endpoint,
+)
 
 MAX_RAW_BYTES = 2 * 1024 * 1024 * 1024
 READ_CHUNK_BYTES = 1024 * 1024
@@ -67,7 +71,7 @@ def acquire_osm_export(
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "wb") as output:
-            with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            with open_public_https_endpoint(request, timeout=timeout_seconds) as response:
                 if getattr(response, "status", 200) != 200:
                     raise ValueError(
                         f"Overpass returned HTTP status {getattr(response, 'status', 'unknown')}"
@@ -136,7 +140,7 @@ def _canonical_endpoint(value: object) -> str:
         raise ValueError(
             "OSM acquisition endpoint must be an HTTPS URL without credentials, query or fragment"
         )
-    return value
+    return validate_configured_https_endpoint(value, field_name="OSM acquisition endpoint")
 
 
 def _validate_retrieved_at(value: str) -> None:
