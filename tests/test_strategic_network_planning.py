@@ -124,6 +124,45 @@ def fixture_graph() -> PlanningGraphSnapshot:
     )
 
 
+def subchain_fixture_graph() -> PlanningGraphSnapshot:
+    graph = fixture_graph()
+    connector_bc = edge(
+        "connector-bc",
+        "B",
+        "C",
+        "LINESTRING (0 60, 40 30)",
+        highway="cycleway",
+        bicycle="designated",
+        length_m=50,
+    )
+    connector_cd = edge(
+        "connector-cd",
+        "C",
+        "D",
+        "LINESTRING (40 30, 100 0)",
+        highway="cycleway",
+        bicycle="designated",
+        length_m=70,
+    )
+    component = replace(
+        graph.component_records[0],
+        node_ids=(*graph.component_records[0].node_ids, "C"),
+        directed_edge_ids=(
+            *graph.component_records[0].directed_edge_ids,
+            connector_bc.directed_edge_id,
+            connector_cd.directed_edge_id,
+        ),
+        node_count=5,
+        edge_count=7,
+    )
+    return replace(
+        graph,
+        edge_records=(*graph.edge_records, connector_bc, connector_cd),
+        node_records=(*graph.node_records, PlanningNodeRecord("C", "main", "main")),
+        component_records=(component,),
+    )
+
+
 def discovery(graph: PlanningGraphSnapshot, *obligations: CorridorObligation):
     return discover_candidate_sets(
         CandidateDiscoveryRequest(
@@ -434,6 +473,282 @@ def test_compiler_selection_exposes_governed_comparison_reason() -> None:
     assert "a-road-major-protected-infrastructure" in selection.selection_reason
     assert selection.decision_id is None
     assert selection.decision_maker is None
+
+
+def test_source_baseline_matching_unselected_candidate_is_dashed_reviewable() -> None:
+    from satn.strategic_network_publication import project_strategic_network
+
+    graph = fixture_graph()
+    discovered = discovery(graph, CorridorObligation("corridor-a-d", "A", "D"))
+    unselected = next(item for item in discovered.candidate_records if item.edge_ids == ("a-road",))
+    baseline = EffectiveStrategicSection(
+        section_id="baseline-a-road",
+        obligation_id="baseline-a-road",
+        candidate_id=None,
+        network_role="interurban-spine",
+        routing_edge_ids=("a-road",),
+        reverse_routing_edge_ids=(),
+        geometry_wkt="LINESTRING (0 0, 100 0)",
+        authority=PlanningAuthority.COMPILER,
+        alignment_bases=("a-road",),
+        primary_alignment_basis="a-road",
+        intervention_state="upgrade-required",
+        source_ids=("baseline-source-a-road",),
+        evidence_ids=("baseline-evidence-a-road",),
+    )
+    preparation = SimpleNamespace(
+        source_baseline_sections=(baseline,),
+        units=(),
+    )
+
+    result = compile_strategic_network(
+        StrategicNetworkPlanningRequest(
+            graph=graph,
+            discovery=discovered,
+            area_fingerprint="a" * 64,
+            corridor_obligations=preparation,
+            required_sections=(baseline,),
+            backbone_obligation_ids=(baseline.obligation_id,),
+        )
+    )
+
+    retained = next(
+        item for item in result.effective_network.sections if item.section_id == baseline.section_id
+    )
+    assert retained.candidate_id == unselected.candidate_id
+    assert retained.display_state == "candidate-discarded"
+    assert retained.source_ids == baseline.source_ids
+    assert retained.evidence_ids == baseline.evidence_ids
+    disposition = next(
+        item
+        for item in result.unselected_candidates
+        if item.candidate_id == unselected.candidate_id
+    )
+    assert disposition.disposition == "unselected"
+    assert disposition.comparison_reason
+    feature = next(
+        item
+        for item in project_strategic_network(result).layers["Strategic Main Network"]["features"]
+        if item["id"] == baseline.section_id
+    )
+    assert feature["properties"]["selection_disposition"] == "unselected"
+    assert feature["properties"]["display_state"] == "candidate-discarded"
+    assert feature["properties"]["pattern"] == "dash"
+    assert feature["properties"]["comparison_reason"] == disposition.comparison_reason
+
+
+def test_source_baseline_matching_selected_candidate_preserves_provenance_kinds() -> None:
+    graph = fixture_graph()
+    discovered = discovery(graph, CorridorObligation("corridor-a-d", "A", "D"))
+    selected = next(
+        item for item in discovered.candidate_records if item.edge_ids == ("cycle-ab", "cycle-bd")
+    )
+    discovered = replace(
+        discovered,
+        candidate_records=tuple(
+            replace(
+                item,
+                evidence_ids=("candidate-evidence-cycle",),
+            )
+            if item.candidate_id == selected.candidate_id
+            else item
+            for item in discovered.candidate_records
+        ),
+    )
+    baseline = EffectiveStrategicSection(
+        section_id="baseline-cycle",
+        obligation_id="baseline-cycle",
+        candidate_id=None,
+        network_role="interurban-spine",
+        routing_edge_ids=("cycle-ab", "cycle-bd"),
+        reverse_routing_edge_ids=(),
+        geometry_wkt="LINESTRING (0 0, 0 60, 100 0)",
+        authority=PlanningAuthority.COMPILER,
+        alignment_bases=("mapped-cycleway",),
+        primary_alignment_basis="mapped-cycleway",
+        intervention_state="existing-provision",
+        source_ids=("baseline-source-cycle",),
+        evidence_ids=("baseline-evidence-cycle",),
+    )
+    preparation = SimpleNamespace(
+        source_baseline_sections=(baseline,),
+        units=(),
+    )
+
+    result = compile_strategic_network(
+        StrategicNetworkPlanningRequest(
+            graph=graph,
+            discovery=discovered,
+            area_fingerprint="a" * 64,
+            corridor_obligations=preparation,
+            required_sections=(baseline,),
+            backbone_obligation_ids=(baseline.obligation_id,),
+        )
+    )
+
+    retained = next(
+        item
+        for item in result.effective_network.sections
+        if item.candidate_id == selected.candidate_id
+    )
+    assert retained.source_ids == baseline.source_ids
+    assert retained.evidence_ids == (
+        "baseline-evidence-cycle",
+        "candidate-evidence-cycle",
+    )
+
+
+def test_source_baseline_subchain_of_unselected_candidate_is_dashed() -> None:
+    graph = fixture_graph()
+    discovered = discovery(graph, CorridorObligation("corridor-a-d", "A", "D"))
+    candidate_set_id = discovered.candidate_sets[0].candidate_set_id
+    a_road = next(item for item in discovered.candidate_records if item.edge_ids == ("a-road",))
+    cycle = next(
+        item for item in discovered.candidate_records if item.edge_ids == ("cycle-ab", "cycle-bd")
+    )
+    baseline = EffectiveStrategicSection(
+        section_id="baseline-cycle-prefix",
+        obligation_id="baseline-cycle-prefix",
+        candidate_id=None,
+        network_role="interurban-spine",
+        routing_edge_ids=("cycle-ab",),
+        reverse_routing_edge_ids=(),
+        geometry_wkt="LINESTRING (0 0, 0 60)",
+        authority=PlanningAuthority.COMPILER,
+        alignment_bases=("mapped-cycleway",),
+        primary_alignment_basis="mapped-cycleway",
+        intervention_state="existing-provision",
+        source_ids=("baseline-source-cycle-prefix",),
+        evidence_ids=("baseline-evidence-cycle-prefix",),
+    )
+    preparation = SimpleNamespace(source_baseline_sections=(baseline,), units=())
+
+    base_request = request(
+        graph,
+        discovered,
+        compiler_preferred_candidate_ids=((candidate_set_id, a_road.candidate_id),),
+    )
+    result = compile_strategic_network(
+        replace(
+            base_request,
+            corridor_obligations=preparation,
+            required_sections=(baseline,),
+            backbone_obligation_ids=(baseline.obligation_id,),
+        )
+    )
+
+    retained = next(
+        item for item in result.effective_network.sections if "cycle-ab" in item.routing_edge_ids
+    )
+    assert retained.candidate_id == cycle.candidate_id
+    assert retained.display_state == "candidate-discarded"
+    assert retained.source_ids == baseline.source_ids
+
+
+def test_source_baseline_subchain_of_selected_candidate_is_absorbed() -> None:
+    graph = fixture_graph()
+    discovered = discovery(graph, CorridorObligation("corridor-a-d", "A", "D"))
+    baseline = EffectiveStrategicSection(
+        section_id="baseline-cycle-prefix-selected",
+        obligation_id="baseline-cycle-prefix-selected",
+        candidate_id=None,
+        network_role="interurban-spine",
+        routing_edge_ids=("cycle-ab",),
+        reverse_routing_edge_ids=(),
+        geometry_wkt="LINESTRING (0 0, 0 60)",
+        authority=PlanningAuthority.COMPILER,
+        alignment_bases=("mapped-cycleway",),
+        primary_alignment_basis="mapped-cycleway",
+        intervention_state="existing-provision",
+        source_ids=("baseline-source-cycle-prefix-selected",),
+        evidence_ids=("baseline-evidence-cycle-prefix-selected",),
+    )
+    preparation = SimpleNamespace(source_baseline_sections=(baseline,), units=())
+    base_request = request(graph, discovered)
+    result = compile_strategic_network(
+        replace(
+            base_request,
+            corridor_obligations=preparation,
+            required_sections=(baseline,),
+            backbone_obligation_ids=(baseline.obligation_id,),
+        )
+    )
+
+    assert not any(
+        item.section_id == baseline.section_id for item in result.effective_network.sections
+    )
+    selected = next(
+        item
+        for item in result.effective_network.sections
+        if item.candidate_id is not None and "cycle-ab" in item.routing_edge_ids
+    )
+    assert selected.source_ids == baseline.source_ids
+    assert selected.evidence_ids == baseline.evidence_ids
+
+
+def test_partial_baseline_reconciliation_keeps_edge_local_provenance() -> None:
+    graph = subchain_fixture_graph()
+    discovered = discovery(graph, CorridorObligation("corridor-a-d", "A", "D"))
+    selected = next(
+        item
+        for item in discovered.candidate_records
+        if item.edge_ids == ("cycle-ab", "connector-bc", "connector-cd")
+    )
+    baseline = EffectiveStrategicSection(
+        section_id="baseline-cycle-two-edge-provenance",
+        obligation_id="baseline-cycle-two-edge-provenance",
+        candidate_id=None,
+        network_role="interurban-spine",
+        routing_edge_ids=("cycle-ab", "cycle-bd"),
+        reverse_routing_edge_ids=(),
+        geometry_wkt="LINESTRING (0 0, 0 60, 100 0)",
+        authority=PlanningAuthority.COMPILER,
+        alignment_bases=("mapped-cycleway",),
+        primary_alignment_basis="mapped-cycleway",
+        intervention_state="existing-provision",
+        source_ids=("source-cycle-ab", "source-cycle-bd"),
+        evidence_ids=("evidence-cycle-ab", "evidence-cycle-bd"),
+    )
+    preparation = SimpleNamespace(
+        source_baseline_sections=(
+            SimpleNamespace(
+                section_id=baseline.section_id,
+                edge_provenance=(
+                    ("cycle-ab", ("source-cycle-ab",), ("evidence-cycle-ab",)),
+                    ("cycle-bd", ("source-cycle-bd",), ("evidence-cycle-bd",)),
+                ),
+            ),
+        ),
+        units=(),
+    )
+    base_request = request(graph, discovered)
+    result = compile_strategic_network(
+        replace(
+            base_request,
+            corridor_obligations=preparation,
+            required_sections=(baseline,),
+            backbone_obligation_ids=(baseline.obligation_id,),
+            compiler_preferred_candidate_ids=(
+                (discovered.candidate_sets[0].candidate_set_id, selected.candidate_id),
+            ),
+        )
+    )
+
+    selected_section = next(
+        item
+        for item in result.effective_network.sections
+        if item.candidate_id == selected.candidate_id
+    )
+    assert selected_section.source_ids == ("source-cycle-ab",)
+    assert selected_section.evidence_ids == ("evidence-cycle-ab",)
+    dashed = next(
+        item
+        for item in result.effective_network.sections
+        if item.display_state == "candidate-discarded"
+    )
+    assert dashed.routing_edge_ids == ("cycle-bd",)
+    assert dashed.source_ids == ("source-cycle-bd",)
+    assert dashed.evidence_ids == ("evidence-cycle-bd",)
 
 
 def test_candidate_discovery_gaps_survive_into_reviewable_network() -> None:

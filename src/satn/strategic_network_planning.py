@@ -289,6 +289,8 @@ class EffectiveStrategicSection:
     network_scope: str | None = None
     attachment_node_ids: tuple[str, ...] = ()
     parent_obligation_ids: tuple[str, ...] = ()
+    source_ids: tuple[str, ...] = ()
+    evidence_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         scope = self.network_scope
@@ -305,6 +307,14 @@ class EffectiveStrategicSection:
         if len(set(parent_ids)) != len(parent_ids):
             raise ValueError("effective strategic section parent obligation IDs must be unique")
         object.__setattr__(self, "parent_obligation_ids", parent_ids)
+        source_ids = tuple(str(item) for item in self.source_ids if str(item))
+        if len(set(source_ids)) != len(source_ids):
+            raise ValueError("effective strategic section source IDs must be unique")
+        object.__setattr__(self, "source_ids", source_ids)
+        evidence_ids = tuple(str(item) for item in self.evidence_ids if str(item))
+        if len(set(evidence_ids)) != len(evidence_ids):
+            raise ValueError("effective strategic section evidence IDs must be unique")
+        object.__setattr__(self, "evidence_ids", evidence_ids)
 
 
 @dataclass(frozen=True)
@@ -1300,6 +1310,10 @@ def _mesh_materialized_sections(
     if not sections:
         return (), (), (), ()
     edge_by_id = {edge.directed_edge_id: edge for edge in request.graph.edge_records}
+    source_baseline_ids = {
+        str(item.section_id)
+        for item in getattr(request.corridor_obligations, "source_baseline_sections", ())
+    }
     candidates: list[CandidateRouteSection] = []
     normalized_sections: list[EffectiveStrategicSection] = []
     support_attachment_nodes = {
@@ -1335,16 +1349,20 @@ def _mesh_materialized_sections(
                 last_node_id = f"access-support:{section.section_id}:end"
         else:
             if not section.routing_edge_ids:
-                raise ValueError(f"mesh section has no planning edges: {section.section_id}")
-            first_edge = edge_by_id.get(section.routing_edge_ids[0])
-            last_edge = edge_by_id.get(section.routing_edge_ids[-1])
-            if first_edge is None or last_edge is None:
-                missing = next(
-                    edge_id for edge_id in section.routing_edge_ids if edge_id not in edge_by_id
-                )
-                raise ValueError(f"mesh section edge is absent: {missing}")
-            first_node_id = first_edge.from_node_id
-            last_node_id = last_edge.to_node_id
+                if section.section_id not in source_baseline_ids:
+                    raise ValueError(f"mesh section has no planning edges: {section.section_id}")
+                first_node_id = f"source-baseline:{section.section_id}:start"
+                last_node_id = f"source-baseline:{section.section_id}:end"
+            else:
+                first_edge = edge_by_id.get(section.routing_edge_ids[0])
+                last_edge = edge_by_id.get(section.routing_edge_ids[-1])
+                if first_edge is None or last_edge is None:
+                    missing = next(
+                        edge_id for edge_id in section.routing_edge_ids if edge_id not in edge_by_id
+                    )
+                    raise ValueError(f"mesh section edge is absent: {missing}")
+                first_node_id = first_edge.from_node_id
+                last_node_id = last_edge.to_node_id
         # A-road backbone units use the interurban role for publication, while
         # their governed unit scope may still be urban. Preserve that explicit
         # scope; only the legacy default for ordinary interurban sections is
@@ -1471,6 +1489,22 @@ def _mesh_materialized_sections(
             and not _a_section_replaced_by_compared_candidate(section)
         )
     }
+    if source_baseline_ids:
+        # Source-union sections are required Main infrastructure.  Keep every
+        # selected non-support section alongside that inventory so a town-pair
+        # choice cannot be removed merely because its component is separate
+        # from one of the source chains.
+        protected_section_ids.update(
+            section.section_id
+            for section in normalized_sections
+            if section.network_role.casefold()
+            not in {
+                "community-access",
+                "school-access",
+                "strategic-destination-access",
+                "cross-spine-connector",
+            }
+        )
     assembly = assemble_strategic_main_network(
         StrategicMainNetworkRequest(
             route_sections=tuple(candidates),
@@ -2630,6 +2664,267 @@ def compile_strategic_network(
                     comparison_reason,
                 )
             )
+
+    source_baseline_ids = {
+        str(item.section_id)
+        for item in getattr(request.corridor_obligations, "source_baseline_sections", ())
+    }
+    if source_baseline_ids:
+        baseline_sections = tuple(
+            section for section in sections if section.obligation_id in source_baseline_ids
+        )
+        prepared_baselines_by_id = {
+            str(item.section_id): item
+            for item in getattr(request.corridor_obligations, "source_baseline_sections", ())
+        }
+        graph_edges_by_id = {edge.directed_edge_id: edge for edge in request.graph.edge_records}
+        unselected_ids = {
+            item.candidate_id for item in dispositions if item.disposition == "unselected"
+        }
+        selected_records = tuple(
+            record
+            for record in request.discovery.candidate_records
+            if record.candidate_id in selected_ids
+        )
+        unselected_records = tuple(
+            record
+            for record in request.discovery.candidate_records
+            if record.candidate_id in unselected_ids
+        )
+
+        def covered_baseline_indices(
+            baseline: EffectiveStrategicSection,
+            record: object,
+        ) -> set[int]:
+            forward = tuple(baseline.routing_edge_ids)
+            if not forward:
+                return set()
+            baseline_orientations = [(forward, tuple(range(len(forward))))]
+            reverse = tuple(baseline.reverse_routing_edge_ids)
+            if reverse:
+                baseline_orientations.append((reverse, tuple(range(len(forward) - 1, -1, -1))))
+            candidate_orientations = [tuple(getattr(record, "edge_ids", ()))]
+            candidate_reverse = tuple(getattr(record, "reverse_edge_ids", ()))
+            if candidate_reverse:
+                candidate_orientations.append(candidate_reverse)
+            covered: set[int] = set()
+            for baseline_edges, index_map in baseline_orientations:
+                for candidate_edges in candidate_orientations:
+                    if not candidate_edges:
+                        continue
+                    for baseline_start in range(len(baseline_edges)):
+                        for candidate_start in range(len(candidate_edges)):
+                            run = 0
+                            while (
+                                baseline_start + run < len(baseline_edges)
+                                and candidate_start + run < len(candidate_edges)
+                                and baseline_edges[baseline_start + run]
+                                == candidate_edges[candidate_start + run]
+                            ):
+                                run += 1
+                            if run:
+                                covered.update(index_map[baseline_start : baseline_start + run])
+            return covered
+
+        def provenance_for_indices(
+            baseline: EffectiveStrategicSection,
+            indices: set[int],
+        ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+            metadata = prepared_baselines_by_id.get(baseline.section_id, baseline)
+            raw_provenance = tuple(getattr(metadata, "edge_provenance", ()))
+            by_edge = {
+                str(edge_id): (
+                    tuple(str(item) for item in source_ids),
+                    tuple(str(item) for item in evidence_ids),
+                )
+                for edge_id, source_ids, evidence_ids in raw_provenance
+            }
+            if not by_edge:
+                for edge_id in baseline.routing_edge_ids:
+                    edge = graph_edges_by_id.get(edge_id)
+                    if edge is None or edge.source_edge_id not in baseline.source_ids:
+                        continue
+                    by_edge[str(edge_id)] = ((str(edge.source_edge_id),), ())
+            if by_edge:
+                source_ids = tuple(
+                    sorted(
+                        {
+                            source_id
+                            for index in indices
+                            for source_id in by_edge.get(
+                                baseline.routing_edge_ids[index], ((), ())
+                            )[0]
+                        }
+                    )
+                )
+                evidence_ids = tuple(
+                    sorted(
+                        {
+                            evidence_id
+                            for index in indices
+                            for evidence_id in by_edge.get(
+                                baseline.routing_edge_ids[index], ((), ())
+                            )[1]
+                        }
+                    )
+                )
+                return source_ids, evidence_ids
+            if len(indices) == len(baseline.routing_edge_ids):
+                return baseline.source_ids, baseline.evidence_ids
+            return (), ()
+
+        def baseline_fragment(
+            baseline: EffectiveStrategicSection,
+            start: int,
+            end: int,
+            *,
+            candidate_id: str | None,
+        ) -> EffectiveStrategicSection | None:
+            edge_ids = tuple(baseline.routing_edge_ids[start:end])
+            if not edge_ids:
+                return None
+            reverse_ids = tuple(baseline.reverse_routing_edge_ids)
+            if reverse_ids and len(reverse_ids) == len(baseline.routing_edge_ids):
+                reverse_ids = tuple(
+                    baseline.reverse_routing_edge_ids[
+                        len(baseline.routing_edge_ids) - end : len(baseline.routing_edge_ids)
+                        - start
+                    ]
+                )
+            else:
+                reverse_ids = ()
+            if start == 0 and end == len(baseline.routing_edge_ids):
+                geometry_wkt = baseline.geometry_wkt
+                section_id = baseline.section_id
+            else:
+                try:
+                    geometry_wkt = _edge_geometry(request.graph, edge_ids)
+                except (KeyError, TypeError, ValueError):
+                    return None
+                section_id = _stable_id(
+                    "source-baseline-fragment",
+                    (baseline.section_id, start, end, candidate_id),
+                )
+            source_ids, evidence_ids = provenance_for_indices(
+                baseline,
+                set(range(start, end)),
+            )
+            return replace(
+                baseline,
+                section_id=section_id,
+                obligation_id=section_id,
+                candidate_id=candidate_id,
+                routing_edge_ids=edge_ids,
+                reverse_routing_edge_ids=reverse_ids,
+                geometry_wkt=geometry_wkt,
+                display_state=("candidate-discarded" if candidate_id is not None else None),
+                source_ids=source_ids,
+                evidence_ids=evidence_ids,
+            )
+
+        baseline_fragments: dict[str, tuple[EffectiveStrategicSection, ...]] = {}
+        selected_baselines: dict[str, list[tuple[EffectiveStrategicSection, set[int]]]] = {}
+        for baseline in baseline_sections:
+            edge_count = len(baseline.routing_edge_ids)
+            if edge_count == 0:
+                baseline_fragments[baseline.section_id] = (baseline,)
+                continue
+            selected_by_index: dict[int, set[str]] = {}
+            unselected_by_index: dict[int, set[str]] = {}
+            for record in selected_records:
+                covered_indices = covered_baseline_indices(baseline, record)
+                for index in covered_indices:
+                    selected_by_index.setdefault(index, set()).add(record.candidate_id)
+                if covered_indices:
+                    selected_baselines.setdefault(record.candidate_id, []).append(
+                        (baseline, covered_indices)
+                    )
+            for record in unselected_records:
+                for index in covered_baseline_indices(baseline, record):
+                    unselected_by_index.setdefault(index, set()).add(record.candidate_id)
+            fragments: list[EffectiveStrategicSection] = []
+            start = 0
+            while start < edge_count:
+                if selected_by_index.get(start):
+                    status = "selected"
+                    candidate_id = None
+                elif unselected_by_index.get(start):
+                    status = "unselected"
+                    candidate_id = min(unselected_by_index[start])
+                else:
+                    status = "solid"
+                    candidate_id = None
+                end = start + 1
+                while end < edge_count:
+                    if selected_by_index.get(end):
+                        next_status = "selected"
+                        next_candidate_id = None
+                    elif unselected_by_index.get(end):
+                        next_status = "unselected"
+                        next_candidate_id = min(unselected_by_index[end])
+                    else:
+                        next_status = "solid"
+                        next_candidate_id = None
+                    if (next_status, next_candidate_id) != (status, candidate_id):
+                        break
+                    end += 1
+                if status != "selected":
+                    fragment = baseline_fragment(
+                        baseline,
+                        start,
+                        end,
+                        candidate_id=candidate_id,
+                    )
+                    if fragment is not None:
+                        fragments.append(fragment)
+                start = end
+            baseline_fragments[baseline.section_id] = tuple(fragments)
+
+        reconciled_sections: list[EffectiveStrategicSection] = []
+        for section in sections:
+            if section.obligation_id in source_baseline_ids:
+                reconciled_sections.extend(baseline_fragments.get(section.section_id, (section,)))
+                continue
+            baselines = selected_baselines.get(section.candidate_id or "", ())
+            if baselines and section.candidate_id in selected_ids:
+                selected_record = next(
+                    (
+                        item
+                        for item in selected_records
+                        if item.candidate_id == section.candidate_id
+                    ),
+                    None,
+                )
+                section = replace(
+                    section,
+                    source_ids=tuple(
+                        sorted(
+                            {
+                                *section.source_ids,
+                                *(
+                                    item
+                                    for baseline, indices in baselines
+                                    for item in provenance_for_indices(baseline, indices)[0]
+                                ),
+                            }
+                        )
+                    ),
+                    evidence_ids=tuple(
+                        sorted(
+                            {
+                                *section.evidence_ids,
+                                *getattr(selected_record, "evidence_ids", ()),
+                                *(
+                                    item
+                                    for baseline, indices in baselines
+                                    for item in provenance_for_indices(baseline, indices)[1]
+                                ),
+                            }
+                        )
+                    ),
+                )
+            reconciled_sections.append(section)
+        sections = reconciled_sections
 
     for target_id, decision_id in officer_choices:
         if not any(

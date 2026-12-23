@@ -909,6 +909,7 @@ def _compile_network(
             prepared_urban_journeys=(
                 prepared_urban_journeys if legacy_urban_journey_mode else None
             ),
+            source_network=routable_network,
         )
         network_selection_preparation = NetworkSelectionPreparationResult(
             spine_access_preparation=spine_access_candidate_preparation,

@@ -25,6 +25,7 @@ from enum import StrEnum
 from itertools import combinations, pairwise
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 
 import geopandas as gpd
 import pandas as pd
@@ -51,7 +52,16 @@ from satn.route_source_facts import (
     build_route_source_fact_indexes,
     derive_route_source_facts,
 )
-from satn.routing import RoadGraph, RouteOption, _coordinate_id, _present, _truthy, choose_alignment
+from satn.routing import (
+    RoadGraph,
+    RouteOption,
+    _coordinate_id,
+    _directed_edge_identity,
+    _present,
+    _source_edge_id,
+    _truthy,
+    choose_alignment,
+)
 from satn.section_population import (
     MaterialPopulationDifference,
     SectionPopulationAssessment,
@@ -71,6 +81,18 @@ STRATEGIC_DESTINATION_GRAPH_BINDING_CONTRACT = "satn-strategic-destination-graph
 _ID = re.compile(r"^[a-z0-9][a-z0-9._:-]*$")
 _ROUTING_ROLES = ("direct", "strategic-spine", "ncn-informed", "low-traffic")
 _TYPED_CYCLE_ALIGNMENT_BASES = frozenset({"current-ncn", "reclassified-ncn", "greenway"})
+_SOURCE_BASELINE_ALIGNMENT_BASES = frozenset(
+    {
+        "a-road",
+        "current-ncn",
+        "ncn-link",
+        "reclassified-ncn",
+        "greenway",
+        "mapped-cycleway",
+        "cycle-track",
+        "shared-use-path",
+    }
+)
 
 
 def _fingerprint(value: object) -> str:
@@ -370,6 +392,43 @@ class PreparedStrategicCorridorUnit:
 
 
 @dataclass(frozen=True)
+class SourceBaselineSection:
+    """One exact source chain carried directly into Strategic Main planning."""
+
+    section_id: str
+    routing_start_node_id: str
+    routing_end_node_id: str
+    routing_edge_ids: tuple[str, ...]
+    reverse_routing_edge_ids: tuple[str, ...]
+    source_ids: tuple[str, ...]
+    evidence_ids: tuple[str, ...]
+    alignment_bases: tuple[str, ...]
+    primary_alignment_basis: str | None
+    network_scope: str | None = None
+    geometry_wkt: str | None = None
+    edge_provenance: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = ()
+
+    def canonical(self) -> dict[str, object]:
+        return {
+            "section_id": self.section_id,
+            "routing_start_node_id": self.routing_start_node_id,
+            "routing_end_node_id": self.routing_end_node_id,
+            "routing_edge_ids": list(self.routing_edge_ids),
+            "reverse_routing_edge_ids": list(self.reverse_routing_edge_ids),
+            "source_ids": list(self.source_ids),
+            "evidence_ids": list(self.evidence_ids),
+            "alignment_bases": list(self.alignment_bases),
+            "primary_alignment_basis": self.primary_alignment_basis,
+            "network_scope": self.network_scope,
+            "geometry_wkt": self.geometry_wkt,
+            "edge_provenance": [
+                [edge_id, list(source_ids), list(evidence_ids)]
+                for edge_id, source_ids, evidence_ids in self.edge_provenance
+            ],
+        }
+
+
+@dataclass(frozen=True)
 class StrategicCorridorPreparationResult:
     """Immutable non-mutating output for the strategic-corridor sibling seam."""
 
@@ -386,6 +445,7 @@ class StrategicCorridorPreparationResult:
     material_population_differences: tuple[MaterialPopulationDifference, ...]
     preparation_fingerprint: str
     phase_diagnostics: dict[str, object]
+    source_baseline_sections: tuple[SourceBaselineSection, ...] = ()
     urban_journeys: UrbanJourneyPreparation | None = None
 
     @property
@@ -403,6 +463,9 @@ class StrategicCorridorPreparationResult:
             "missing_inputs": list(self.missing_inputs),
             "evidence_fingerprints": list(self.evidence_fingerprints),
             "evidence_lineage": self.evidence_lineage,
+            "source_baseline_sections": [
+                item.canonical() for item in self.source_baseline_sections
+            ],
             "urban_journeys": (
                 self.urban_journeys.canonical() if self.urban_journeys is not None else None
             ),
@@ -481,6 +544,7 @@ def prepare_strategic_corridors(
     urban_spines: gpd.GeoDataFrame | None = None,
     urban_places: gpd.GeoDataFrame | None = None,
     prepared_urban_journeys: UrbanJourneyPreparation | None = None,
+    source_network: gpd.GeoDataFrame | None = None,
 ) -> StrategicCorridorPreparationResult:
     """Generate only finite, current, evidence-bound strategic units.
 
@@ -592,6 +656,14 @@ def prepare_strategic_corridors(
         excluded_cycle_pairs,
         source_fact_indexes=source_fact_indexes,
     )
+    source_baseline_sections = _source_baseline_sections(
+        profile,
+        road_graph,
+        urban_extent=urban_extent,
+        source_fact_indexes=source_fact_indexes,
+        official_road_classification=official_road_classification,
+        source_network=source_network,
+    )
     if urban_journeys is None or not urban_journeys.places:
         units, issues = _interurban_units(
             profile,
@@ -666,6 +738,7 @@ def prepare_strategic_corridors(
         "a_road_backbone_issues": len(backbone_issues),
         "typed_cycle_corridor_units": len(cycle_units),
         "typed_cycle_corridor_issues": len(cycle_issues),
+        "source_baseline_sections": len(source_baseline_sections),
         "route_searches": route_searches,
         "urban_places": len(urban_journeys.places) if urban_journeys is not None else 0,
         "urban_adjacencies": len(urban_journeys.adjacencies) if urban_journeys is not None else 0,
@@ -707,6 +780,7 @@ def prepare_strategic_corridors(
         "missing_inputs": sorted(set(missing)),
         "evidence_fingerprints": list(fingerprints),
         "evidence_lineage": lineage,
+        "source_baseline_sections": [item.canonical() for item in source_baseline_sections],
         "urban_journeys": urban_journeys.canonical() if urban_journeys is not None else None,
         **(
             {
@@ -733,6 +807,7 @@ def prepare_strategic_corridors(
         material_population_differences=material_population_differences,
         preparation_fingerprint=_fingerprint(provisional),
         phase_diagnostics=phase_diagnostics,
+        source_baseline_sections=source_baseline_sections,
         urban_journeys=urban_journeys,
     )
 
@@ -1469,6 +1544,10 @@ def _typed_cycle_corridor_units(
 
     units: list[PreparedStrategicCorridorUnit] = []
     issues: list[StrategicCorridorIssue] = []
+    edge_nodes_by_id = {
+        str(data.get("directed_edge_id")): (str(left), str(right))
+        for left, right, data in graph.graph.edges(data=True)
+    }
     for chain in chains:
         raw_nodes = tuple(str(item) for item in chain["path_nodes"])
         if len(raw_nodes) < 2 or raw_nodes[0] == raw_nodes[-1]:
@@ -1536,6 +1615,7 @@ def _typed_cycle_corridor_units(
             precomputed_options=route_options.get(pair),
             exact_backbone_option=exact_option,
             source_fact_indexes=source_fact_indexes,
+            edge_nodes_by_id=edge_nodes_by_id,
         )
         if not candidate_set.candidates:
             continue
@@ -1836,6 +1916,512 @@ def _a_road_backbone_units(
     return tuple(sorted(units, key=lambda item: item.unit_id)), tuple(
         sorted(issues, key=lambda item: item.obligation_id or item.detail)
     )
+
+
+def _source_baseline_edge_rows(
+    graph: RoadGraph,
+    source_network: gpd.GeoDataFrame | None,
+) -> Iterable[tuple[str, str, dict[str, object]]]:
+    """Yield exact source rows, including parallel rows absent from RoadGraph."""
+
+    if source_network is None:
+        yield from graph.graph.edges(data=True)
+        return
+
+    projected = gpd.GeoSeries(source_network.geometry, crs=source_network.crs).to_crs(27700)
+    rows = [
+        (index, row, projected.iloc[position])
+        for position, (index, row) in enumerate(source_network.iterrows())
+        if isinstance(row.geometry, LineString) and len(row.geometry.coords) >= 2
+    ]
+    source_id_counts: dict[str, int] = defaultdict(int)
+    for index, row, _projected_geometry in rows:
+        source_id_counts[_source_edge_id(row, index)] += 1
+
+    for index, row, projected_geometry in sorted(
+        rows,
+        key=lambda item: (
+            str(item[1].get("u") or ""),
+            str(item[1].get("v") or ""),
+            _source_edge_id(item[1], item[0]),
+            item[1].geometry.wkb_hex,
+            str(item[0]),
+        ),
+    ):
+        geometry = row.geometry
+        source_edge_id = _source_edge_id(row, index)
+        left = str(row.get("u")) if _present(row.get("u")) else _coordinate_id(geometry.coords[0])
+        right = str(row.get("v")) if _present(row.get("v")) else _coordinate_id(geometry.coords[-1])
+        source_length = row.get("length")
+        length_m = (
+            float(source_length) if _present(source_length) else float(projected_geometry.length)
+        )
+        directed_id = _directed_edge_identity(
+            source_edge_id,
+            left,
+            right,
+            projected_geometry,
+            duplicate_source_id=source_id_counts[source_edge_id] > 1,
+            crs="EPSG:27700",
+        )
+        data = {
+            "edge_id": source_edge_id,
+            "directed_edge_id": directed_id,
+            "geometry": geometry,
+            "length_m": length_m,
+            "highway": row.get("highway"),
+            "ref": row.get("ref"),
+            "bicycle": row.get("bicycle"),
+            "cycle_alignment_bases": row.get("cycle_alignment_bases", ()),
+            "evidence_ids": row.get("evidence_ids", ()),
+        }
+        yield left, right, data
+        if not _present(row.get("u")) and not _truthy(row.get("oneway")):
+            reverse_geometry = LineString(list(geometry.coords)[::-1])
+            reverse_projected_geometry = LineString(list(projected_geometry.coords)[::-1])
+            reverse_data = data | {
+                "geometry": reverse_geometry,
+                "directed_edge_id": _directed_edge_identity(
+                    source_edge_id,
+                    right,
+                    left,
+                    reverse_projected_geometry,
+                    duplicate_source_id=True,
+                    crs="EPSG:27700",
+                ),
+            }
+            yield right, left, reverse_data
+
+
+def _source_baseline_sections(
+    profile: NetworkSelectionProfile,
+    graph: RoadGraph,
+    *,
+    urban_extent: gpd.GeoDataFrame | None = None,
+    source_fact_indexes: RouteSourceFactIndexes | None = None,
+    official_road_classification: gpd.GeoDataFrame | None = None,
+    source_network: gpd.GeoDataFrame | None = None,
+) -> tuple[SourceBaselineSection, ...]:
+    """Build compact exact source chains without candidate admission.
+
+    This inventory is a required Main input.  It uses only explicit edge facts
+    (A-road reference, typed NCN/Greenway evidence, or mapped cycleway facts),
+    and therefore cannot turn an unrelated verified asset into a corridor.
+    Physical reciprocal rows are one segment; contiguous segments sharing the
+    same explicit bases are carried as one chain.
+    """
+
+    precedence = profile.candidate_source_precedence or (
+        CandidateSourceClass.VERIFIED_EXISTING_ASSET,
+        CandidateSourceClass.A_ROAD_CORRIDOR,
+        CandidateSourceClass.B_ROAD_CORRIDOR,
+        CandidateSourceClass.OTHER_ROUTABLE,
+    )
+    baseline_edge_rows = tuple(_source_baseline_edge_rows(graph, source_network))
+    if source_network is None:
+        indexes = source_fact_indexes or build_route_source_fact_indexes(graph)
+        facts_graph: object = graph
+    else:
+        edge_records = tuple(
+            SimpleNamespace(
+                directed_edge_id=data["directed_edge_id"],
+                source_edge_id=data["edge_id"],
+                length_m=data["length_m"],
+                highway=data.get("highway"),
+                ref=data.get("ref"),
+                bicycle=data.get("bicycle"),
+                cycle_alignment_bases=data.get("cycle_alignment_bases", ()),
+            )
+            for _left, _right, data in baseline_edge_rows
+        )
+        facts_graph = SimpleNamespace(
+            edge_records=edge_records,
+        )
+        by_directed: dict[str, list[dict[str, object]]] = defaultdict(list)
+        by_source: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for record in edge_records:
+            edge = {
+                "directed_edge_id": record.directed_edge_id,
+                "source_edge_id": record.source_edge_id,
+                "edge_id": record.source_edge_id,
+                "length_m": record.length_m,
+                "highway": record.highway,
+                "ref": record.ref,
+                "bicycle": record.bicycle,
+                "cycle_alignment_bases": record.cycle_alignment_bases,
+            }
+            by_directed[str(record.directed_edge_id)].append(edge)
+            by_source[str(record.source_edge_id)].append(edge)
+        indexes = RouteSourceFactIndexes(
+            by_directed={key: tuple(value) for key, value in by_directed.items()},
+            by_source={key: tuple(value) for key, value in by_source.items()},
+        )
+    records: dict[tuple[tuple[tuple[float, float], ...]], dict[str, object]] = {}
+    for left, right, data in sorted(
+        baseline_edge_rows,
+        key=lambda item: (
+            str(item[2].get("directed_edge_id") or ""),
+            str(item[0]),
+            str(item[1]),
+        ),
+    ):
+        geometry = data.get("geometry")
+        directed_id = str(data.get("directed_edge_id") or "")
+        source_id = str(data.get("edge_id") or "")
+        if (
+            not isinstance(geometry, LineString)
+            or len(geometry.coords) < 2
+            or not directed_id
+            or not source_id
+        ):
+            continue
+        facts = derive_route_source_facts(
+            (directed_id,), facts_graph, precedence, source_fact_indexes=indexes
+        )
+        bases = tuple(sorted(set(facts.alignment_bases) & _SOURCE_BASELINE_ALIGNMENT_BASES))
+        if not facts.complete or not (set(bases) - {"ncn-link"}):
+            continue
+        coordinates = tuple((float(x), float(y)) for x, y in geometry.coords)
+        canonical_coordinates = min(coordinates, tuple(reversed(coordinates)))
+        key = (canonical_coordinates,)
+        record = records.setdefault(
+            key,
+            {
+                "coordinates": canonical_coordinates,
+                "source_ids": set(),
+                "evidence_ids": set(),
+                "alignment_bases": set(),
+                "directions": {},
+                "geometries": {},
+                "projected_geometry": None,
+            },
+        )
+        source_ids = record["source_ids"]
+        evidence_ids = record["evidence_ids"]
+        alignment_bases = record["alignment_bases"]
+        directions = record["directions"]
+        assert isinstance(source_ids, set)
+        assert isinstance(evidence_ids, set)
+        assert isinstance(alignment_bases, set)
+        assert isinstance(directions, dict)
+        geometries = record["geometries"]
+        assert isinstance(geometries, dict)
+        source_ids.add(source_id)
+        raw_evidence_ids = data.get("evidence_ids", ())
+        if isinstance(raw_evidence_ids, str):
+            evidence_ids.add(raw_evidence_ids)
+        elif isinstance(raw_evidence_ids, Iterable):
+            evidence_ids.update(str(item) for item in raw_evidence_ids if str(item))
+        alignment_bases.update(bases)
+        directions[(str(left), str(right))] = directed_id
+        geometries[directed_id] = geometry
+        if record["projected_geometry"] is None:
+            projected_geometry = gpd.GeoSeries([geometry], crs=graph.crs).to_crs(27700).iloc[0]
+            record["projected_geometry"] = projected_geometry
+
+    urban_geometry = None
+    if urban_extent is not None and not urban_extent.empty:
+        urban_geometry = urban_extent.to_crs(27700).geometry.union_all()
+    grouped: dict[tuple[str, ...], list[tuple[tuple[tuple[float, float], ...]]]] = defaultdict(list)
+    for key, record in records.items():
+        bases = tuple(sorted(str(item) for item in record["alignment_bases"]))
+        grouped[bases].append(key)
+
+    sections: list[SourceBaselineSection] = []
+    for bases, group_keys in sorted(grouped.items()):
+        adjacency: dict[str, list[tuple[tuple[tuple[float, float], ...]]]] = defaultdict(list)
+        for key in group_keys:
+            directions = records[key]["directions"]
+            assert isinstance(directions, dict)
+            left, right = min(directions, key=repr)
+            adjacency[left].append(key)
+            adjacency[right].append(key)
+        for node_id in adjacency:
+            adjacency[node_id].sort(key=repr)
+        structural = {node_id for node_id, incident in adjacency.items() if len(incident) != 2}
+        remaining = set(group_keys)
+        paths: list[tuple[tuple[str, ...], tuple[tuple[tuple[float, float], ...], ...]]] = []
+
+        def walk(
+            start: str,
+            first_key: tuple[tuple[float, float], ...],
+            *,
+            _remaining=remaining,
+            _structural=structural,
+            _adjacency=adjacency,
+            _records=records,
+            _paths=paths,
+        ) -> None:
+            path_nodes = [start]
+            path_keys: list[tuple[tuple[float, float], ...]] = []
+            current = start
+            key = first_key
+            while key in _remaining:
+                _remaining.remove(key)
+                path_keys.append(key)
+                directions = _records[key]["directions"]
+                assert isinstance(directions, dict)
+                left, right = min(directions, key=repr)
+                if current == left:
+                    next_node = right
+                elif current == right:
+                    next_node = left
+                else:
+                    break
+                path_nodes.append(next_node)
+                if next_node in _structural:
+                    break
+                next_keys = [item for item in _adjacency[next_node] if item in _remaining]
+                if not next_keys:
+                    break
+                current = next_node
+                key = next_keys[0]
+            if path_keys and len(path_nodes) > 1:
+                _paths.append((tuple(path_nodes), tuple(path_keys)))
+
+        for start in sorted(structural):
+            for key in adjacency[start]:
+                if key in remaining:
+                    walk(start, key)
+        for key in sorted(tuple(remaining), key=repr):
+            directions = records[key]["directions"]
+            assert isinstance(directions, dict)
+            walk(min(directions, key=repr)[0], key)
+
+        for path_nodes, path_keys in paths:
+            oriented_chunks = _orient_source_baseline_path(path_nodes, path_keys, records)
+            if oriented_chunks is None:
+                continue
+            for start_node, end_node, edge_ids, reverse_ids, chunk_keys in oriented_chunks:
+                source_ids = tuple(
+                    sorted(
+                        {
+                            source_id
+                            for key in chunk_keys
+                            for source_id in records[key]["source_ids"]
+                        }
+                    )
+                )
+                evidence_ids = tuple(
+                    sorted(
+                        {
+                            evidence_id
+                            for key in chunk_keys
+                            for evidence_id in records[key]["evidence_ids"]
+                        }
+                    )
+                )
+                facts = derive_route_source_facts(
+                    edge_ids, facts_graph, precedence, source_fact_indexes=indexes
+                )
+                if not facts.complete:
+                    continue
+                edge_provenance = tuple(
+                    (
+                        str(edge_id),
+                        tuple(sorted(str(item) for item in records[key]["source_ids"])),
+                        tuple(sorted(str(item) for item in records[key]["evidence_ids"])),
+                    )
+                    for key, edge_id in zip(chunk_keys, edge_ids, strict=True)
+                )
+                section_id = _stable_id(
+                    "source-baseline",
+                    {
+                        "source_ids": source_ids,
+                        "alignment_bases": bases,
+                        "routing_edge_ids": edge_ids,
+                    },
+                )
+                scope = None
+                if urban_geometry is not None:
+                    if any(
+                        records[key]["projected_geometry"].intersects(urban_geometry)
+                        for key in chunk_keys
+                    ):
+                        scope = "urban"
+                    else:
+                        scope = "rural"
+                sections.append(
+                    SourceBaselineSection(
+                        section_id=section_id,
+                        routing_start_node_id=start_node,
+                        routing_end_node_id=end_node,
+                        routing_edge_ids=edge_ids,
+                        reverse_routing_edge_ids=reverse_ids,
+                        source_ids=source_ids,
+                        evidence_ids=evidence_ids,
+                        alignment_bases=tuple(
+                            sorted(set(facts.alignment_bases) & _SOURCE_BASELINE_ALIGNMENT_BASES)
+                        ),
+                        primary_alignment_basis=(
+                            facts.primary_alignment_basis
+                            if facts.primary_alignment_basis in _SOURCE_BASELINE_ALIGNMENT_BASES
+                            else None
+                        ),
+                        network_scope=scope,
+                        edge_provenance=edge_provenance,
+                    )
+                )
+    existing_source_ids = {source_id for section in sections for source_id in section.source_ids}
+    for chain in _official_a_road_chains(official_road_classification):
+        if str(chain.get("official_classification")) != "a-road":
+            continue
+        chain_source_ids = tuple(sorted(str(item) for item in chain.get("source_ids", ())))
+        if set(chain_source_ids) & existing_source_ids:
+            continue
+        start_node = _bound_backbone_node(graph, chain["start_point"])
+        end_node = _bound_backbone_node(graph, chain["end_point"])
+        if start_node is not None and end_node is not None and start_node != end_node:
+            continue
+        coordinates: list[tuple[float, float]] = []
+        for geometry in tuple(chain.get("geometries", ())):
+            if not isinstance(geometry, LineString) or len(geometry.coords) < 2:
+                continue
+            points = [(float(x), float(y)) for x, y in geometry.coords]
+            if coordinates and coordinates[-1] == points[0]:
+                coordinates.extend(points[1:])
+            else:
+                coordinates.extend(points)
+        if len(coordinates) < 2:
+            continue
+        geometry = LineString(coordinates)
+        chain_id = str(chain["chain_id"])
+        section_id = _stable_id("source-baseline-official-a-road", chain_id)
+        scope = None
+        if urban_geometry is not None:
+            scope = "urban" if geometry.intersects(urban_geometry) else "rural"
+        sections.append(
+            SourceBaselineSection(
+                section_id=section_id,
+                routing_start_node_id=_stable_id("a-road-backbone-endpoint", (chain_id, "start")),
+                routing_end_node_id=_stable_id("a-road-backbone-endpoint", (chain_id, "end")),
+                routing_edge_ids=(),
+                reverse_routing_edge_ids=(),
+                source_ids=chain_source_ids,
+                evidence_ids=tuple(sorted(str(item) for item in chain.get("evidence_ids", ()))),
+                alignment_bases=("a-road",),
+                primary_alignment_basis="a-road",
+                network_scope=scope,
+                geometry_wkt=geometry.wkt,
+            )
+        )
+    return tuple(sorted(sections, key=lambda item: item.section_id))
+
+
+def _orient_source_baseline_path(
+    path_nodes: tuple[str, ...],
+    path_keys: tuple[tuple[tuple[float, float], ...], ...],
+    records: Mapping[tuple[tuple[tuple[float, float], ...]], Mapping[str, object]],
+) -> (
+    list[
+        tuple[
+            str, str, tuple[str, ...], tuple[str, ...], tuple[tuple[tuple[float, float], ...], ...]
+        ]
+    ]
+    | None
+):
+    """Orient and split one physical chain using supplied directed identities.
+
+    A source inventory remains useful when neighboring rows share a node ID but
+    their supplied geometry does not meet, or when one-way rows alternate
+    direction.  Those cases become separate exact sections rather than being
+    dropped as an invented continuous route.
+    """
+
+    for nodes, keys in (
+        (path_nodes, path_keys),
+        (tuple(reversed(path_nodes)), tuple(reversed(path_keys))),
+    ):
+        edge_ids: list[str] = []
+        reverse_for_forward: list[str | None] = []
+        valid = True
+        for index, key in enumerate(keys):
+            directions = records[key]["directions"]
+            assert isinstance(directions, dict)
+            forward = directions.get((nodes[index], nodes[index + 1]))
+            if forward is None:
+                valid = False
+                break
+            edge_ids.append(str(forward))
+            reverse = directions.get((nodes[index + 1], nodes[index]))
+            reverse_for_forward.append(str(reverse) if reverse is not None else None)
+        if valid:
+            geometries: list[LineString] = []
+            for key, edge_id in zip(keys, edge_ids, strict=True):
+                edge_geometries = records[key]["geometries"]
+                assert isinstance(edge_geometries, dict)
+                geometry = edge_geometries[edge_id]
+                assert isinstance(geometry, LineString)
+                geometries.append(geometry)
+            chunks: list[
+                tuple[
+                    str,
+                    str,
+                    tuple[str, ...],
+                    tuple[str, ...],
+                    tuple[tuple[tuple[float, float], ...], ...],
+                ]
+            ] = []
+            chunk_start = 0
+            for index in range(1, len(geometries)):
+                if tuple(geometries[index - 1].coords)[-1] != next(iter(geometries[index].coords)):
+                    chunk_keys = tuple(keys[chunk_start:index])
+                    chunk_edges = tuple(edge_ids[chunk_start:index])
+                    reverse_ids = (
+                        tuple(
+                            str(item) for item in reversed(reverse_for_forward[chunk_start:index])
+                        )
+                        if all(item is not None for item in reverse_for_forward[chunk_start:index])
+                        else ()
+                    )
+                    chunks.append(
+                        (
+                            nodes[chunk_start],
+                            nodes[index],
+                            chunk_edges,
+                            reverse_ids,
+                            chunk_keys,
+                        )
+                    )
+                    chunk_start = index
+            chunk_keys = tuple(keys[chunk_start:])
+            chunk_edges = tuple(edge_ids[chunk_start:])
+            reverse_ids = (
+                tuple(str(item) for item in reversed(reverse_for_forward[chunk_start:]))
+                if all(item is not None for item in reverse_for_forward[chunk_start:])
+                else ()
+            )
+            chunks.append(
+                (
+                    nodes[chunk_start],
+                    nodes[-1],
+                    chunk_edges,
+                    reverse_ids,
+                    chunk_keys,
+                )
+            )
+            return chunks
+
+    # No single directed orientation covers the whole physical chain. Retain
+    # every source segment in the direction actually supplied by the graph.
+    chunks = []
+    for key in path_keys:
+        directions = records[key]["directions"]
+        assert isinstance(directions, dict)
+        if not directions:
+            continue
+        (start_node, end_node), edge_id = min(directions.items(), key=repr)
+        reverse_id = directions.get((end_node, start_node))
+        chunks.append(
+            (
+                str(start_node),
+                str(end_node),
+                (str(edge_id),),
+                (str(reverse_id),) if reverse_id is not None else (),
+                (key,),
+            )
+        )
+    return chunks or None
 
 
 def _interurban_units(

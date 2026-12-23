@@ -352,6 +352,13 @@ _INTERVENTION_STYLES: dict[str, dict[str, str]] = {
         "halo": "#8bd3ea",
         "pattern": "cross-hatch",
     },
+    "candidate-discarded": {
+        "label": "Considered alternative",
+        "text": "Considered alternative",
+        "core": "#8c8c8c",
+        "halo": "#d0d0d0",
+        "pattern": "dash",
+    },
 }
 
 _BASIS_HALO: dict[str, tuple[str, str]] = {
@@ -454,6 +461,8 @@ def _style_for(
         return dict(_INTERVENTION_STYLES["reference-route"])
     if display_value == "unresolved-gap":
         return dict(_INTERVENTION_STYLES["unresolved-gap"])
+    if display_value == "candidate-discarded":
+        return dict(_INTERVENTION_STYLES["candidate-discarded"])
     if _text(authority) == "governed-reference-provisional":
         return dict(_INTERVENTION_STYLES["reference-route"])
     return dict(_INTERVENTION_STYLES.get(intervention_value, _INTERVENTION_STYLES["undetermined"]))
@@ -956,13 +965,19 @@ def project_strategic_network(
             "candidate_id": section.candidate_id,
             "candidate_set_id": None,
             "connection_id": None,
-            "selection_disposition": "selected",
+            "selection_disposition": (
+                "unselected"
+                if getattr(section, "display_state", None) == "candidate-discarded"
+                else "selected"
+            ),
             "network_role": section.network_role,
             "authority": authority,
             "alignment_basis": basis_label,
             "alignment_basis_key": basis_key,
             "alignment_bases": list(getattr(section, "alignment_bases", ()) or ()),
             "primary_alignment_basis": getattr(section, "primary_alignment_basis", None),
+            "source_ids": list(getattr(section, "source_ids", ()) or ()),
+            "evidence_ids": list(getattr(section, "evidence_ids", ()) or ()),
             "intervention_state": getattr(section, "intervention_state", None),
             "display_state": getattr(section, "display_state", None),
             "routing_edge_ids": list(getattr(section, "routing_edge_ids", ())),
@@ -983,13 +998,31 @@ def project_strategic_network(
                     "candidate_set_id": getattr(candidate_set, "candidate_set_id", None),
                     "connection_id": getattr(candidate_set, "connection_id", None),
                     "selection_disposition": getattr(
-                        selection, "selection_disposition", "selected"
+                        selection,
+                        "selection_disposition",
+                        (
+                            "unselected"
+                            if getattr(section, "display_state", None) == "candidate-discarded"
+                            else "selected"
+                        ),
                     ),
                     "candidate_evidence_fingerprints": list(
                         getattr(candidate, "evidence_fingerprints", ()) or ()
                     ),
                 }
             )
+            if selection is None:
+                disposition = dispositions.get(section_candidate_id)
+                if disposition is not None:
+                    properties.update(
+                        {
+                            "disposition": getattr(disposition, "disposition", "unselected"),
+                            "reason": getattr(disposition, "reason", "retained alternative"),
+                        }
+                    )
+                    comparison_reason = getattr(disposition, "comparison_reason", None)
+                    if comparison_reason is not None:
+                        properties["comparison_reason"] = comparison_reason
         elif selection is not None:
             properties.update(
                 {

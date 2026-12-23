@@ -451,7 +451,13 @@ def _facts(
     # Preserve that candidate-level attribution and use the routed facts to
     # add any observable minority bases and delivery burden.
     source_class = candidate_source if explicit_bases else facts.generation_source_class
-    if source_class is CandidateSourceClass.VERIFIED_EXISTING_ASSET:
+    has_explicit_cycle_provision = bool(
+        set(bases) & {"mapped-cycleway", "cycle-track", "shared-use-path", "greenway"}
+    )
+    if (
+        source_class is CandidateSourceClass.VERIFIED_EXISTING_ASSET
+        and has_explicit_cycle_provision
+    ):
         reuse = ReuseFirstCandidateClass.EXISTING_CYCLE_PROVISION
     elif source_class in {
         CandidateSourceClass.A_ROAD_CORRIDOR,
@@ -1329,6 +1335,10 @@ def compile_effective_strategic_network(
         )
     required_sections = (
         *required_sections,
+        *_source_baseline_sections(request.preparation, graph),
+    )
+    required_sections = (
+        *required_sections,
         *_access_support_sections(request.access_support),
     )
     attachment_diagnostics = _urban_attachment_diagnostics(
@@ -1375,14 +1385,95 @@ def compile_effective_strategic_network(
         officer_decisions=None,
         required_sections=required_sections,
         backbone_obligation_ids=tuple(
-            unit.unit_id
-            for unit in request.preparation.units
-            if getattr(unit, "backbone_required", False)
+            (
+                *(
+                    item.section_id
+                    for item in getattr(request.preparation, "source_baseline_sections", ())
+                ),
+                *(
+                    unit.unit_id
+                    for unit in request.preparation.units
+                    if getattr(unit, "backbone_required", False)
+                ),
+            )
         ),
         mesh_profile=request.mesh_profile,
         mesh_profile_fingerprint=request.mesh_profile.fingerprint,
     )
     return _evaluate_planning_request(planning_request)
+
+
+def _source_baseline_sections(
+    preparation: object,
+    graph: PlanningGraphSnapshot,
+) -> tuple[object, ...]:
+    """Translate prepared exact source chains into required Main sections."""
+
+    if preparation is None:
+        return ()
+    from satn.strategic_network_planning import EffectiveStrategicSection, PlanningAuthority
+
+    edge_by_id = {item.directed_edge_id: item for item in graph.edge_records}
+
+    def intervention_state(edge_ids: tuple[str, ...], primary_basis: str | None) -> str:
+        if primary_basis == "a-road":
+            return "upgrade-required"
+        edges = [edge_by_id.get(edge_id) for edge_id in edge_ids]
+        if not edges or any(edge is None for edge in edges):
+            return "undetermined"
+        explicit_cycle_highways = {
+            "cycleway",
+            "cycle_track",
+            "cycle-track",
+            "greenway",
+            "shared_use_path",
+            "shared-use-path",
+            "path-cycleway",
+        }
+        for edge in edges:
+            assert edge is not None
+            highway = (edge.highway or "").casefold().replace("_", "-")
+            bicycle = (edge.bicycle or "").casefold()
+            if highway in explicit_cycle_highways:
+                continue
+            if highway in {"path", "track"} and bicycle in {"yes", "designated", "official"}:
+                continue
+            return "undetermined"
+        return "existing-provision"
+
+    sections: list[EffectiveStrategicSection] = []
+    for baseline in getattr(preparation, "source_baseline_sections", ()):
+        edge_ids = tuple(str(item) for item in baseline.routing_edge_ids)
+        if getattr(baseline, "geometry_wkt", None):
+            geometry_wkt = str(baseline.geometry_wkt)
+        else:
+            try:
+                geometry_wkt = _route_geometry(graph, edge_ids).wkt
+            except (KeyError, ValueError) as error:
+                raise ValueError(
+                    f"source baseline section {baseline.section_id} is absent from Planning Graph"
+                ) from error
+        sections.append(
+            EffectiveStrategicSection(
+                section_id=str(baseline.section_id),
+                obligation_id=str(baseline.section_id),
+                candidate_id=None,
+                network_role="interurban-spine",
+                routing_edge_ids=edge_ids,
+                reverse_routing_edge_ids=tuple(
+                    str(item) for item in baseline.reverse_routing_edge_ids
+                ),
+                geometry_wkt=geometry_wkt,
+                authority=PlanningAuthority.COMPILER,
+                alignment_bases=tuple(str(item) for item in baseline.alignment_bases),
+                primary_alignment_basis=baseline.primary_alignment_basis,
+                intervention_state=intervention_state(edge_ids, baseline.primary_alignment_basis),
+                source_ids=tuple(str(item) for item in baseline.source_ids),
+                evidence_ids=tuple(str(item) for item in baseline.evidence_ids),
+                network_scope=getattr(baseline, "network_scope", None),
+            )
+        )
+    return tuple(sorted(sections, key=lambda item: item.section_id))
 
 
 __all__ = [

@@ -8,7 +8,7 @@ import geopandas as gpd
 import pandas as pd
 from bath_saltford_fixture import configured_bath_saltford
 from shapely.affinity import translate
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, Polygon
 
 import satn.strategic_corridors as strategic_corridors_module
 from satn.agents import FakeAgentRuntime
@@ -38,6 +38,477 @@ def _compiled(tmp_path: Path):
     snapshot(config)
     source = load_snapshot(config)
     return config, source, compile_network(config, source, FakeAgentRuntime())
+
+
+def test_source_baseline_preparation_retains_a_and_existing_cycleway_sources(
+    tmp_path: Path,
+) -> None:
+    """Source membership does not depend on a town-pair route option."""
+
+    config = configured_bath_saltford(tmp_path)
+    snapshot(config)
+    network = gpd.GeoDataFrame(
+        [
+            {
+                "source_id": "raw-a",
+                "u": "a0",
+                "v": "a1",
+                "oneway": True,
+                "highway": "primary",
+                "ref": "A99",
+                "geometry": LineString([(0.0, 0.0), (100.0, 0.0)]),
+            },
+            {
+                "source_id": "raw-cycle",
+                "u": "c0",
+                "v": "c1",
+                "oneway": False,
+                "highway": "cycleway",
+                "geometry": LineString([(0.0, 1000.0), (100.0, 1000.0)]),
+            },
+            {
+                "source_id": "raw-ncn",
+                "u": "n0",
+                "v": "n1",
+                "oneway": False,
+                "highway": "cycleway",
+                "geometry": LineString([(0.0, 2000.0), (100.0, 2000.0)]),
+            },
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    context = gpd.GeoDataFrame(
+        [
+            {
+                "feature_type": "ncn-route",
+                "geometry": LineString([(0.0, 2000.0), (100.0, 2000.0)]),
+            }
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    network = mark_ncn_edges(network, context)
+    empty = gpd.GeoDataFrame(
+        {"geometry": gpd.GeoSeries([], crs=network.crs)},
+        geometry="geometry",
+        crs=network.crs,
+    )
+
+    result = prepare_strategic_corridors(
+        config.compilation.network_selection,
+        road_graph=RoadGraph(network),
+        spine_access_connections=empty,
+        access_obligations=empty,
+        context=context,
+        source_config=config.source,
+        config_directory=config.config_path.parent,
+    )
+
+    source_ids = {
+        source_id for item in result.source_baseline_sections for source_id in item.source_ids
+    }
+    assert {"raw-a", "raw-cycle", "raw-ncn"} <= source_ids
+    assert all(
+        not item.routing_edge_ids or item.section_id.startswith("source-baseline-")
+        for item in result.source_baseline_sections
+    )
+    a_baseline = next(
+        item for item in result.source_baseline_sections if "raw-a" in item.source_ids
+    )
+    assert a_baseline.reverse_routing_edge_ids == ()
+    assert a_baseline.primary_alignment_basis == "a-road"
+
+
+def test_in_scope_ncn_context_without_graph_attachment_is_retained_as_baseline(
+    tmp_path: Path,
+) -> None:
+    """Presence evidence keeps an in-scope NCN geometry when no edge matches it."""
+
+    config = configured_bath_saltford(tmp_path)
+    snapshot(config)
+    network = gpd.GeoDataFrame(
+        [
+            {
+                "source_id": "unrelated-road",
+                "u": "network-start",
+                "v": "network-end",
+                "oneway": False,
+                "highway": "secondary",
+                "geometry": LineString([(0.0, 0.0), (100.0, 0.0)]),
+            }
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    context = gpd.GeoDataFrame(
+        [
+            {
+                "feature_type": "ncn-route",
+                "source_id": "6342.0",
+                "evidence_id": "ncn-route-4c15c84e77fe",
+                "network_scope": "rural",
+                "geometry": LineString([(10.0, 10.0), (90.0, 10.0)]),
+            },
+            {
+                "feature_type": "ncn-route",
+                "source_id": "out-of-scope-ncn",
+                "evidence_id": "ncn-route-out-of-scope",
+                "network_scope": "rural",
+                "geometry": LineString([(200.0, 200.0), (300.0, 200.0)]),
+            },
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    boundary = gpd.GeoDataFrame(
+        [{"geometry": Polygon([(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)])}],
+        geometry="geometry",
+        crs=27700,
+    )
+    empty = gpd.GeoDataFrame(
+        {"geometry": gpd.GeoSeries([], crs=network.crs)},
+        geometry="geometry",
+        crs=network.crs,
+    )
+
+    result = prepare_strategic_corridors(
+        config.compilation.network_selection,
+        road_graph=RoadGraph(network),
+        spine_access_connections=empty,
+        access_obligations=empty,
+        context=context,
+        source_config=config.source,
+        config_directory=config.config_path.parent,
+        area_definition=boundary,
+        source_network=network,
+    )
+
+    baseline = next(item for item in result.source_baseline_sections if "6342.0" in item.source_ids)
+    assert baseline.routing_edge_ids == ()
+    assert baseline.geometry_wkt == LineString([(10.0, 10.0), (90.0, 10.0)]).wkt
+    assert baseline.source_ids == ("6342.0",)
+    assert baseline.evidence_ids == ("ncn-route-4c15c84e77fe",)
+    assert baseline.alignment_bases == ("current-ncn",)
+    assert baseline.primary_alignment_basis == "current-ncn"
+    assert "out-of-scope-ncn" not in {
+        source_id for item in result.source_baseline_sections for source_id in item.source_ids
+    }
+    assert any(
+        item.reason == "source-baseline-context-no-graph-attachment"
+        and item.obligation_id == baseline.section_id
+        for item in result.issues
+    )
+
+
+def test_source_baseline_uses_parallel_source_rows_before_roadgraph_reduction(
+    tmp_path: Path,
+) -> None:
+    config = configured_bath_saltford(tmp_path)
+    snapshot(config)
+    network = gpd.GeoDataFrame(
+        [
+            {
+                "source_id": "parallel-a",
+                "u": "shared-start",
+                "v": "shared-end",
+                "oneway": True,
+                "highway": "primary",
+                "ref": "A99",
+                "geometry": LineString([(0.0, 0.0), (100.0, 0.0)]),
+            },
+            {
+                "source_id": "parallel-cycle",
+                "u": "shared-start",
+                "v": "shared-end",
+                "oneway": True,
+                "highway": "cycleway",
+                "geometry": LineString([(0.0, 10.0), (100.0, 10.0)]),
+            },
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    empty = gpd.GeoDataFrame(
+        {"geometry": gpd.GeoSeries([], crs=network.crs)},
+        geometry="geometry",
+        crs=network.crs,
+    )
+
+    result = prepare_strategic_corridors(
+        config.compilation.network_selection,
+        road_graph=RoadGraph(network),
+        spine_access_connections=empty,
+        access_obligations=empty,
+        context=empty,
+        source_config=config.source,
+        config_directory=config.config_path.parent,
+        source_network=network,
+    )
+
+    sections_by_source = {
+        source_id: item for item in result.source_baseline_sections for source_id in item.source_ids
+    }
+    assert {"parallel-a", "parallel-cycle"} <= set(sections_by_source)
+    assert (
+        sections_by_source["parallel-a"].routing_edge_ids
+        != sections_by_source["parallel-cycle"].routing_edge_ids
+    )
+
+
+def test_source_baseline_survives_effective_compile_and_publication(tmp_path: Path) -> None:
+    """Prepared source obligations become canonical Main sections."""
+
+    from satn.compiled_network_bundle import (
+        decode_compiled_network_bundle,
+        encode_compiled_network_bundle,
+    )
+    from satn.effective_strategic_network import (
+        EffectiveStrategicNetworkRequest,
+        compile_effective_strategic_network,
+        planning_graph_from_compiler_edges,
+    )
+    from satn.strategic_network_publication import project_strategic_network
+
+    config = configured_bath_saltford(tmp_path)
+    snapshot(config)
+    network = gpd.GeoDataFrame(
+        [
+            {
+                "source_id": source_id,
+                "u": start,
+                "v": end,
+                "oneway": False,
+                "highway": highway,
+                "ref": ref,
+                "geometry": geometry,
+            }
+            for source_id, start, end, highway, ref, geometry in (
+                (
+                    "raw-a",
+                    "a0",
+                    "a1",
+                    "primary",
+                    "A99",
+                    LineString([(0.0, 0.0), (100.0, 0.0)]),
+                ),
+                (
+                    "raw-cycle",
+                    "c0",
+                    "c1",
+                    "cycleway",
+                    None,
+                    LineString([(0.0, 1000.0), (100.0, 1000.0)]),
+                ),
+                (
+                    "raw-ncn",
+                    "n0",
+                    "n1",
+                    "cycleway",
+                    None,
+                    LineString([(0.0, 2000.0), (100.0, 2000.0)]),
+                ),
+                (
+                    "raw-ncn-carriageway",
+                    "r0",
+                    "r1",
+                    "primary",
+                    None,
+                    LineString([(0.0, 3000.0), (100.0, 3000.0)]),
+                ),
+            )
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    reverse_rows = network.copy()
+    reverse_rows["u"], reverse_rows["v"] = network["v"], network["u"]
+    reverse_rows["geometry"] = network.geometry.map(
+        lambda geometry: LineString(list(geometry.coords)[::-1])
+    )
+    network = gpd.GeoDataFrame(
+        pd.concat([network, reverse_rows], ignore_index=True, sort=False),
+        geometry="geometry",
+        crs=network.crs,
+    )
+    context = gpd.GeoDataFrame(
+        [
+            {
+                "feature_type": "ncn-route",
+                "geometry": LineString([(0.0, 2000.0), (100.0, 2000.0)]),
+            },
+            {
+                "feature_type": "ncn-route",
+                "geometry": LineString([(0.0, 3000.0), (100.0, 3000.0)]),
+            },
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    network = mark_ncn_edges(network, context)
+    empty = gpd.GeoDataFrame(
+        {"geometry": gpd.GeoSeries([], crs=network.crs)},
+        geometry="geometry",
+        crs=network.crs,
+    )
+    preparation = prepare_strategic_corridors(
+        config.compilation.network_selection,
+        road_graph=RoadGraph(network),
+        spine_access_connections=empty,
+        access_obligations=empty,
+        context=context,
+        source_config=config.source,
+        config_directory=config.config_path.parent,
+    )
+    encoded_preparation = encode_compiled_network_bundle(
+        preparation,
+        area_identity="b" * 64,
+        input_identity="a" * 64,
+        dependency_identity="poc-v12",
+        upstream_artifact_ids=(),
+    )
+    decoded_preparation = decode_compiled_network_bundle(encoded_preparation, type(preparation))
+    assert decoded_preparation == preparation
+    graph = planning_graph_from_compiler_edges(
+        network,
+        source_export_fingerprint="a" * 64,
+    )
+    state = compile_effective_strategic_network(
+        EffectiveStrategicNetworkRequest(
+            routable_network=network,
+            preparation=preparation,
+            area_fingerprint="b" * 64,
+            snapshot_fingerprint=graph.source_export_fingerprint,
+        )
+    )
+
+    assert state.result is not None
+    source_by_directed_id = {
+        record.directed_edge_id: record.source_edge_id for record in graph.edge_records
+    }
+    source_sections = {
+        source_by_directed_id[edge_id]
+        for section in state.effective_network.sections
+        if section.network_role == "interurban-spine"
+        for edge_id in section.routing_edge_ids
+    }
+    assert {"raw-a", "raw-cycle", "raw-ncn", "raw-ncn-carriageway"} <= source_sections
+    projection = project_strategic_network(state.result)
+    main_source_ids = {
+        source_by_directed_id[edge_id]
+        for feature in projection.layers["Strategic Main Network"]["features"]
+        for edge_id in feature["properties"].get("routing_edge_ids", ())
+    }
+    assert {"raw-a", "raw-cycle", "raw-ncn", "raw-ncn-carriageway"} <= main_source_ids
+    published_source_ids = {
+        source_id
+        for feature in projection.layers["Strategic Main Network"]["features"]
+        for source_id in feature["properties"].get("source_ids", ())
+    }
+    assert {"raw-a", "raw-cycle", "raw-ncn"} <= published_source_ids
+    published_by_source = {
+        source_id: feature["properties"]
+        for feature in projection.layers["Strategic Main Network"]["features"]
+        for source_id in feature["properties"].get("source_ids", ())
+    }
+    assert published_by_source["raw-a"]["intervention_state"] == "upgrade-required"
+    assert published_by_source["raw-cycle"]["intervention_state"] == "existing-provision"
+    assert published_by_source["raw-ncn-carriageway"]["intervention_state"] == "undetermined"
+
+
+def test_unbound_official_a_road_remains_published_baseline_with_gap(tmp_path: Path) -> None:
+    """An official A-road stays visible when no RoadGraph endpoint is available."""
+
+    from satn.effective_strategic_network import (
+        EffectiveStrategicNetworkRequest,
+        compile_effective_strategic_network,
+        planning_graph_from_compiler_edges,
+    )
+    from satn.strategic_network_publication import project_strategic_network
+
+    config = configured_bath_saltford(tmp_path)
+    snapshot(config)
+    network = gpd.GeoDataFrame(
+        [
+            {
+                "source_id": "unrelated-road",
+                "u": "network-start",
+                "v": "network-end",
+                "oneway": False,
+                "highway": "secondary",
+                "geometry": LineString([(0.0, 0.0), (100.0, 0.0)]),
+            }
+        ],
+        geometry="geometry",
+        crs=27700,
+    )
+    official_geometry = LineString([(10_000.0, 10_000.0), (10_100.0, 10_000.0)])
+    official = gpd.GeoDataFrame(
+        [
+            {
+                "official_feature_id": "official-unbound-a99",
+                "official_classification": "a-road",
+                "official_road_number": "A99",
+                "source_id": "official-a99",
+                "content_fingerprint": "f" * 64,
+                "geometry": official_geometry,
+            }
+        ],
+        geometry="geometry",
+        crs=network.crs,
+    )
+    empty = gpd.GeoDataFrame(
+        {"geometry": gpd.GeoSeries([], crs=network.crs)},
+        geometry="geometry",
+        crs=network.crs,
+    )
+
+    preparation = prepare_strategic_corridors(
+        config.compilation.network_selection,
+        road_graph=RoadGraph(network),
+        spine_access_connections=empty,
+        access_obligations=empty,
+        context=empty,
+        source_config=config.source,
+        config_directory=config.config_path.parent,
+        official_road_classification=official,
+        source_network=network,
+    )
+    baseline = next(
+        item for item in preparation.source_baseline_sections if "official-a99" in item.source_ids
+    )
+    assert baseline.routing_edge_ids == ()
+    assert baseline.geometry_wkt == official_geometry.wkt
+    assert any(item.reason == "a-road-backbone-endpoint-unbound" for item in preparation.issues)
+
+    graph = planning_graph_from_compiler_edges(
+        network,
+        source_export_fingerprint="a" * 64,
+    )
+    state = compile_effective_strategic_network(
+        EffectiveStrategicNetworkRequest(
+            routable_network=network,
+            preparation=preparation,
+            area_fingerprint="b" * 64,
+            snapshot_fingerprint=graph.source_export_fingerprint,
+        )
+    )
+
+    assert state.result is not None
+    assert state.result.status == "complete-with-gaps"
+    projection = project_strategic_network(state.result)
+    feature = next(
+        item
+        for item in projection.layers["Strategic Main Network"]["features"]
+        if "official-a99" in item["properties"].get("source_ids", ())
+    )
+    published_geometry = gpd.GeoSeries([official_geometry], crs=network.crs).to_crs(4326).iloc[0]
+    assert feature["geometry"] == {
+        "type": "LineString",
+        "coordinates": [list(point) for point in published_geometry.coords],
+    }
+    assert feature["properties"]["primary_alignment_basis"] == "a-road"
+    assert any("cannot bind both ends" in item.reason for item in state.result.gaps)
 
 
 def test_compound_external_edge_ids_have_stable_canonical_provenance_ids() -> None:
@@ -665,8 +1136,12 @@ def test_bath_prepares_separate_interurban_and_destination_units(tmp_path: Path)
         "interurban-spine",
         "strategic-destination-access",
     }
+    baseline_obligation_ids = {item.unit_id for item in prepared.units if item.backbone_required}
     interurban_selection = next(
-        item for item in strategic.selections if item.network_role == "interurban-spine"
+        item
+        for item in strategic.selections
+        if item.network_role == "interurban-spine"
+        and item.obligation_id not in baseline_obligation_ids
     )
     assert interurban_selection.authority.value == "compiler"
     selected = next(
@@ -678,7 +1153,7 @@ def test_bath_prepares_separate_interurban_and_destination_units(tmp_path: Path)
     assert selected.source_class.value == "verified-existing-asset"
     assert compiled.network_selection_preparation is not None
     assert len(compiled.network_selection_preparation.alignment_units) == 2
-    units = {item.unit_role: item for item in prepared.units}
+    units = {item.unit_role: item for item in prepared.units if not item.backbone_required}
     assert set(units) == {
         StrategicCorridorUnitRole.INTERURBAN_SPINE,
         StrategicCorridorUnitRole.STRATEGIC_DESTINATION_ACCESS,
@@ -910,6 +1385,7 @@ def test_preloaded_officer_route_is_applied_and_divergence_remains_visible(
         item
         for item in prepared.units
         if item.unit_role is StrategicCorridorUnitRole.INTERURBAN_SPINE
+        and not item.backbone_required
     )
     road = next(
         item
@@ -1284,9 +1760,8 @@ def test_legacy_urban_mode_retains_typed_cycle_corridor_outside_town_pair(
         for unit in former_units
         for candidate in unit.candidate_set.candidates
     )
-    assert not any(
+    assert any(
         "plain-out" in source_id
-        for unit in preparation.units
-        for record in unit.candidate_records
-        for source_id in record.source_ids
+        for baseline in preparation.source_baseline_sections
+        for source_id in baseline.source_ids
     )
