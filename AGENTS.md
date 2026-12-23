@@ -27,12 +27,16 @@ halt ; report
 
 **report** — the outcome against the contract; the proof; rejected claims worth the user's attention, one line each. Nothing else.
 
-## fuses — outside the program, for when its evaluator fails
+## Progress and continuation
 
-```
-rounds = 3            → halt anyway ; report open items, do not chase them
-claim born in round n+1, visible in round n   → rejected
-```
+Continue necessary, evidence-backed work until the contract is proven, the user
+pauses it, or a concrete dependency prevents further authorized progress. Evaluate
+new findings against the contract regardless of when they were discovered.
+
+For delegated or long-running work, maintain the progress record described in
+`docs/agents/delegation.md` before handoffs, after meaningful results, and before
+stopping or resuming. Use recorded evidence to choose the next action; report a
+stalled approach and change it instead of repeating it without new evidence.
 
 ## No unauthoritative limits
 
@@ -61,7 +65,7 @@ State the authority or derivation whenever proposing or applying a limit. If no 
 - Work directly for routine questions, small edits, and tightly coupled changes.
 - For a substantial task with genuinely independent work, the main agent may
   coordinate the global `bounded_explorer`, `bounded_executor`, `bounded_tester`,
-  and `bounded_doc_writer` roles. Use `deep_executor` only as a fallback for an
+  `bounded_reviewer`, and `bounded_doc_writer` roles. Use `deep_executor` only as a fallback for an
   unusually difficult cross-cutting package.
 - Keep the main agent responsible for requirements, planning, task boundaries,
   integration, Git state, user communication, `CONTEXT.md`, and ADR decisions.
@@ -96,26 +100,33 @@ Single-context layout using root `CONTEXT.md` and system-wide ADRs in `docs/adr/
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 
-This project is indexed by GitNexus as **banes-satn** (19325 symbols, 32342 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
+This project is indexed by GitNexus as **agentic-satn-compiler** (35917 symbols, 59893 relationships, 300 execution flows). Use the GitNexus MCP tools to understand code, assess impact, and navigate safely.
 
 > If any GitNexus tool warns the index is stale, run `npx gitnexus analyze` in terminal first.
 
-## Use for navigation
+## Always Do
 
-- When exploring unfamiliar code, `gitnexus_query({query: "concept"})` can locate
-  relevant execution flows without a broad codebase review.
-- When full context on a specific symbol is useful, `gitnexus_context({name:
-  "symbolName"})` can show its callers, callees and participating flows.
-- Use `gitnexus_rename` for graph-aware symbol renames instead of find-and-replace.
+- **MUST run impact analysis before editing any symbol.** Before modifying a function, class, or method, run `gitnexus_impact({target: "symbolName", direction: "upstream"})` and report the blast radius (direct callers, affected processes, risk level) to the user.
+- **MUST run `gitnexus_detect_changes()` before committing** to verify your changes only affect expected symbols and execution flows.
+- **MUST warn the user** if impact analysis returns HIGH or CRITICAL risk before proceeding with edits.
+- When exploring unfamiliar code, use `gitnexus_query({query: "concept"})` to find execution flows instead of grepping. It returns process-grouped results ranked by relevance.
+- When you need full context on a specific symbol — callers, callees, which execution flows it participates in — use `gitnexus_context({name: "symbolName"})`.
+
+## Never Do
+
+- NEVER edit a function, class, or method without first running `gitnexus_impact` on it.
+- NEVER ignore HIGH or CRITICAL risk warnings from impact analysis.
+- NEVER rename symbols with find-and-replace — use `gitnexus_rename` which understands the call graph.
+- NEVER commit changes without running `gitnexus_detect_changes()` to check affected scope.
 
 ## Resources
 
 | Resource | Use for |
 |----------|---------|
-| `gitnexus://repo/banes-satn/context` | Codebase overview, check index freshness |
-| `gitnexus://repo/banes-satn/clusters` | All functional areas |
-| `gitnexus://repo/banes-satn/processes` | All execution flows |
-| `gitnexus://repo/banes-satn/process/{name}` | Step-by-step execution trace |
+| `gitnexus://repo/agentic-satn-compiler/context` | Codebase overview, check index freshness |
+| `gitnexus://repo/agentic-satn-compiler/clusters` | All functional areas |
+| `gitnexus://repo/agentic-satn-compiler/processes` | All execution flows |
+| `gitnexus://repo/agentic-satn-compiler/process/{name}` | Step-by-step execution trace |
 
 ## CLI
 
